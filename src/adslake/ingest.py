@@ -1,69 +1,97 @@
-"""Ingest: read notifications, dedupe objects, merge them, acknowledge.
+"""Ingest: list new delivery objects, merge them, move them to the archive.
 
-Locally the "queue" is a directory of JSON notification files and the bucket is a directory; in AWS
-the same flow reads SQS messages and S3 objects (see ``ObjectStore`` / ``Queue``).
+The bucket itself is the work queue. Stream v2 also sends an SQS notification for every delivery;
+the subscription needs that queue, but we don't read it. After a run, every object outside the
+archive prefix is one that has not been merged yet, so a plain listing finds all the work.
+
+Locally the bucket is a directory (``LocalStore``); in AWS an S3 bucket with the same interface.
 
 Order of operations matters for crash safety:
-1. read all pending notifications;
-2. drop objects already in the ledger, and duplicates within this run;
+1. list objects outside the archive prefix;
+2. drop objects already in the ledger (merged by a run that crashed before archiving them);
 3. merge (one commit per dataset);
 4. write ledger rows;
-5. acknowledge (delete) the notifications - only after the data is committed.
-A crash anywhere before 5 re-delivers the notifications; the ledger and the version rule make the
-retry a no-op.
+5. move all listed objects of known datasets to the archive prefix (a bucket lifecycle rule
+   deletes them later).
+A crash before 5 leaves the objects in place; the next run skips the merged ones through the
+ledger (and the version rule would make re-merging a no-op anyway) and archives them.
 """
 
 from __future__ import annotations
 
-import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .generator import ENTITY_DATASETS
+from .generator import BUCKET, ENTITY_DATASETS
 from .lake import Lake, now
 from .schema import PERFORMANCE
+
+KNOWN_DATASETS = {PERFORMANCE.dataset_id, *ENTITY_DATASETS.values()}
+
+
+def parse_key(key: str) -> tuple[str | None, int | None]:
+    """Dataset id and batch version from a delivery key (``streamDatasetId=.../streamBatchVersion=...``)."""
+    ds = re.search(r"streamDatasetId=([^/]+)", key)
+    ver = re.search(r"streamBatchVersion=(\d+)", key)
+    return (ds.group(1) if ds else None, int(ver.group(1)) if ver else None)
 
 
 @dataclass
 class LocalStore:
-    """Maps ``s3://<bucket>/<key>`` to ``<root>/<key>``."""
+    """A directory standing in for the bucket: ``s3://<bucket>/<key>`` is ``<root>/<key>``."""
 
     root: Path
+    bucket: str = BUCKET
+    archive_prefix: str = "archive/"
+
+    def list_pending(self) -> list[str]:
+        return sorted(f"s3://{self.bucket}/{p.relative_to(self.root).as_posix()}"
+                      for p in self.root.rglob("*.parquet")
+                      if not p.relative_to(self.root).as_posix().startswith(self.archive_prefix))
+
+    def _path(self, uri: str) -> Path:
+        key = uri.split("/", 3)[3]
+        p = self.root / key
+        return p if p.exists() else self.root / self.archive_prefix / key
 
     def read(self, uri: str) -> pa.Table:
-        key = uri.split("/", 3)[3]
-        return pq.read_table(self.root / key)
+        # partitioning=None: don't turn the Hive-style key (streamDatasetId=...) into columns
+        return pq.read_table(self._path(uri), partitioning=None)
+
+    def archive(self, uris: list[str]) -> int:
+        moved = 0
+        for uri in uris:
+            key = uri.split("/", 3)[3]
+            src, dst = self.root / key, self.root / self.archive_prefix / key
+            if src.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.replace(dst)
+                moved += 1
+        return moved
 
 
-@dataclass
-class LocalQueue:
-    root: Path
-
-    def receive(self) -> list[tuple[Path, dict]]:
-        return [(p, json.loads(p.read_text())) for p in sorted(self.root.glob("*.json"))]
-
-    def ack(self, handles: list[Path]) -> None:
-        for p in handles:
-            p.unlink(missing_ok=True)
-
-
-def run_ingest(lake: Lake, queue: LocalQueue, store: LocalStore) -> dict:
-    messages = queue.receive()
+def run_ingest(lake: Lake, store) -> dict:
+    """``store`` lists, reads and archives delivery objects (``LocalStore`` or an S3 equivalent)."""
+    pending = store.list_pending()
     done = lake.merged_uris()
-    todo: dict[str, dict[str, int]] = {}  # dataset -> {uri: batch_version}
-    for _, msg in messages:
-        ds = msg["streamDataset"]["streamDatasetId"]
-        batch = msg["payload"]["batchedS3DataUris"]
-        for uri in batch["s3Uris"]:
-            if uri not in done:
-                todo.setdefault(ds, {})[uri] = batch["streamBatch"]["version"]
+    todo: dict[str, dict[str, int | None]] = {}  # dataset -> {uri: batch_version}
+    unknown: set[str] = set()
+    archivable = []
+    for uri in pending:
+        ds, version = parse_key(uri.split("/", 3)[3])
+        if ds not in KNOWN_DATASETS:
+            unknown.add(ds or "?")  # left in place: a newer AdsLake version will pick it up
+            continue
+        archivable.append(uri)
+        if uri not in done:
+            todo.setdefault(ds, {})[uri] = version
 
-    stats = {"notifications": len(messages), "objects": 0, "skipped_objects": 0}
-    stats["skipped_objects"] = sum(len(m["payload"]["batchedS3DataUris"]["s3Uris"])
-                                   for _, m in messages) - sum(len(v) for v in todo.values())
+    stats: dict = {"listed": len(pending), "objects": 0,
+                   "already_merged": len(archivable) - sum(len(v) for v in todo.values())}
     ledger = []
 
     perf = todo.get(PERFORMANCE.dataset_id, {})
@@ -75,8 +103,7 @@ def run_ingest(lake: Lake, queue: LocalQueue, store: LocalStore) -> dict:
             tables.append(t)
             ledger.append({"uri": uri, "dataset_id": PERFORMANCE.dataset_id,
                            "batch_version": version, "rows": t.num_rows, "ingested_at": now()})
-        res = lake.merge_performance(pa.concat_tables(tables, promote_options="permissive"))
-        stats["performance"] = res
+        stats["performance"] = lake.merge_performance(pa.concat_tables(tables, promote_options="permissive"))
         stats["objects"] += len(perf)
 
     changed = 0
@@ -95,11 +122,9 @@ def run_ingest(lake: Lake, queue: LocalQueue, store: LocalStore) -> dict:
     if any(ds in todo for ds in ENTITY_DATASETS.values()):
         stats["entities_changed"] = changed
 
-    unknown = set(todo) - {PERFORMANCE.dataset_id, *ENTITY_DATASETS.values()}
     if unknown:
-        stats["unknown_datasets"] = sorted(unknown)  # left in the queue on purpose
+        stats["unknown_datasets"] = sorted(unknown)
 
     lake.record_files(ledger)
-    queue.ack([p for p, m in messages
-               if m["streamDataset"]["streamDatasetId"] not in unknown])
+    stats["archived"] = store.archive(archivable)
     return stats

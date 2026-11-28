@@ -48,21 +48,31 @@ def now() -> datetime:
 
 
 class Lake:
-    def __init__(self, root: str | Path, catalog: Catalog | None = None):
-        self.root = Path(root)
+    """Tables in one catalog namespace.
+
+    Locally: ``Lake(root)`` creates a SQLite catalog and a file warehouse under ``root``.
+    In AWS: ``Lake(catalog=GlueCatalog(...), namespace="<glue database>")``.
+    """
+
+    def __init__(self, root: str | Path | None = None, catalog: Catalog | None = None,
+                 namespace: str = NS):
         if catalog is None:
-            (self.root / "warehouse").mkdir(parents=True, exist_ok=True)
+            if root is None:
+                raise ValueError("pass a local root or a catalog")
+            root = Path(root)
+            (root / "warehouse").mkdir(parents=True, exist_ok=True)
             catalog = SqlCatalog(
                 "adslake",
-                uri=f"sqlite:///{self.root / 'catalog.db'}",
-                warehouse=f"file://{(self.root / 'warehouse').resolve()}",
+                uri=f"sqlite:///{root / 'catalog.db'}",
+                warehouse=f"file://{(root / 'warehouse').resolve()}",
             )
         self.catalog = catalog
-        self.catalog.create_namespace_if_not_exists(NS)
+        self.namespace = namespace
+        self.catalog.create_namespace_if_not_exists(namespace)
 
     # ---- tables ---------------------------------------------------------------------------
     def table(self, name: str, schema: pa.Schema, partition: tuple[str, ...] = ()):
-        ident = f"{NS}.{name}"
+        ident = f"{self.namespace}.{name}"
         try:
             return self.catalog.load_table(ident)
         except NoSuchTableError:
@@ -214,4 +224,7 @@ class Lake:
         con.register("entity_history", self.entity_history().scan().to_arrow())
         con.register("ingest_files", self.ingest_files().scan().to_arrow())
         register_views(con)
+        # Keep a reference: relations from ``lake.duck().sql(...)`` need the connection alive
+        # (DuckDB 1.x closes it as soon as the temporary is collected).
+        self._con = con
         return con

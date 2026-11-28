@@ -16,3 +16,14 @@ jobs:
       - run: pip install -e '.[dev]'
       - run: pytest -q
       - run: adslake demo --days 3 --out /tmp/demo
+
+  # Oldest supported setup: Python 3.9 with the oldest library versions we pin anywhere
+  python39:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"
+      - run: pip install 'pyarrow==17.0.0' 'duckdb==1.4.5' 'pyiceberg[sql-sqlite]==0.10.0' -e '.[dev]'
+      - run: pytest -q

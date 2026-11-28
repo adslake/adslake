@@ -11,7 +11,7 @@ import pytest
 
 from adslake.bootstrap import FakeAdsApi, bootstrap_gaps
 from adslake.generator import generate
-from adslake.ingest import LocalQueue, LocalStore, run_ingest
+from adslake.ingest import LocalStore, run_ingest
 from adslake.lake import Lake
 from adslake.schema import PERFORMANCE, to_column
 
@@ -25,9 +25,8 @@ METRICS = PERFORMANCE.metric_columns
 def world(tmp_path_factory):
     out = tmp_path_factory.mktemp("stream")
     stats = generate(out, days=4, seed=11)
-    shutil.copytree(out / "queue", out / "queue_copy")
     lake = Lake(out / "lake")
-    first = run_ingest(lake, LocalQueue(out / "queue"), LocalStore(out / "bucket"))
+    first = run_ingest(lake, LocalStore(out / "bucket"))
     return out, lake, stats, first
 
 
@@ -48,8 +47,11 @@ def _lake_live(lake: Lake) -> dict:
 def test_merged_state_equals_truth(world):
     out, lake, stats, first = world
     assert stats["duplicates"] > 0 and stats["tombstones"] > 0 and stats["out_of_order"] == 1
-    assert first["skipped_objects"] == stats["duplicates"]
+    assert first["objects"] == first["listed"] == stats["objects"]
     assert _lake_live(lake) == _truth_live(out)
+    # merged objects were moved to the archive; nothing unmerged is left in the bucket
+    assert LocalStore(out / "bucket").list_pending() == []
+    assert first["archived"] == stats["objects"]
 
 
 def test_tombstones_are_kept_not_resurrected(world):
@@ -63,14 +65,17 @@ def test_tombstones_are_kept_not_resurrected(world):
     assert bad == 0
 
 
-def test_reingest_is_noop(world):
+def test_crash_before_archive_is_noop(world):
+    """A run merged and wrote the ledger, then crashed before archiving: objects are back in place."""
     out, lake, _, _ = world
     before = lake.performance().current_snapshot().snapshot_id
-    shutil.copytree(out / "queue_copy", out / "queue", dirs_exist_ok=True)
-    again = run_ingest(lake, LocalQueue(out / "queue"), LocalStore(out / "bucket"))
-    assert again["objects"] == 0
+    bucket = out / "bucket"
+    shutil.copytree(bucket / "archive", bucket, dirs_exist_ok=True)
+    shutil.rmtree(bucket / "archive")
+    again = run_ingest(lake, LocalStore(bucket))
+    assert again["objects"] == 0 and again["already_merged"] == again["listed"] > 0
     assert lake.performance().current_snapshot().snapshot_id == before
-    assert not list((out / "queue").glob("*.json"))
+    assert LocalStore(bucket).list_pending() == []
 
 
 def test_merge_without_ledger_is_noop(world):

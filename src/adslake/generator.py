@@ -3,7 +3,8 @@
 Produces, under ``out_dir``:
 
 - ``bucket/``  Parquet objects laid out like a Stream destination bucket (Hive-style keys);
-- ``queue/``   one JSON file per SQS notification, in the order they "arrive";
+- ``queue/``   one JSON file per SQS notification Stream would send (kept for reference; AdsLake
+               finds new objects by listing the bucket and does not need them);
 - ``api/``     what the Ads API would return for every entity (used for metadata bootstrap);
 - ``truth/``   the expected merged state, used by tests.
 

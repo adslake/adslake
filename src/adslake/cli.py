@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .bootstrap import FakeAdsApi, bootstrap_gaps
 from .generator import generate
-from .ingest import LocalQueue, LocalStore, run_ingest
+from .ingest import LocalStore, run_ingest
 from .lake import Lake
 
 
@@ -26,7 +26,7 @@ def cmd_generate(a) -> None:
 def cmd_ingest(a) -> None:
     out = Path(a.out)
     lake = Lake(out / "lake")
-    print(json.dumps(run_ingest(lake, LocalQueue(out / "queue"), LocalStore(out / "bucket")),
+    print(json.dumps(run_ingest(lake, LocalStore(out / "bucket")),
                      indent=1, default=str))
 
 
@@ -36,7 +36,8 @@ def cmd_bootstrap(a) -> None:
 
 
 def cmd_query(a) -> None:
-    print(Lake(Path(a.out) / "lake").duck().sql(a.sql))
+    con = Lake(Path(a.out) / "lake").duck()
+    print(con.sql(a.sql))
 
 
 def cmd_demo(a) -> None:
@@ -46,8 +47,8 @@ def cmd_demo(a) -> None:
     print("1/4 generating synthetic Stream v2 deliveries (Amazon DSP + Sponsored Products)...")
     print(json.dumps(generate(out, days=a.days, seed=a.seed), indent=1))
     lake = Lake(out / "lake")
-    print("\n2/4 ingesting (dedupe, versions, tombstones, out-of-order)...")
-    print(json.dumps(run_ingest(lake, LocalQueue(out / "queue"), LocalStore(out / "bucket")),
+    print("\n2/4 ingesting (versions, tombstones, out-of-order, archive)...")
+    print(json.dumps(run_ingest(lake, LocalStore(out / "bucket")),
                      indent=1, default=str))
     con = lake.duck()
     _print(con, "select entity_type, count(*) as missing from missing_metadata group by 1 order by 1",

@@ -67,7 +67,7 @@ quietly merges rows that should stay separate. Amazon hasn't published the Strea
 datasets yet, so the entity layout here is our best guess and uses field names from the public Ads
 API.
 
-In AWS this runs as one Glue job every 15 minutes in your own account; see
+In AWS the same library runs as a scheduled job in your own account; the design is in
 [docs/architecture.md](docs/architecture.md).
 
 Written from the public Amazon Ads documentation and Amazon's MIT-0 Stream reference application
