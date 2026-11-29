@@ -51,7 +51,7 @@ def cmd_demo(a) -> None:
     print(json.dumps(run_ingest(lake, LocalStore(out / "bucket")),
                      indent=1, default=str))
     con = lake.duck()
-    _print(con, "select entity_type, count(*) as missing from missing_metadata group by 1 order by 1",
+    _print(con, "select doc_type, count(*) as missing from missing_metadata group by 1 order by 1",
            "metadata gaps: entities in performance that Stream never sent")
     print("\n3/4 bootstrapping missing metadata from the Ads API...")
     print(json.dumps(bootstrap_gaps(lake, FakeAdsApi(out / "api")), indent=1))

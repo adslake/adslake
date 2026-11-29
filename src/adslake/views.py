@@ -4,10 +4,10 @@ Entity attributes come from whichever source is newer: the Stream entity feed or
 bootstrap. Stream only sends entities changed after subscribing, so without the API bootstrap
 most names would be missing.
 
-Amazon DSP and Sponsored Products share the same entity tables; field names differ by ad product
+Amazon DSP and Sponsored Products share the same metadata tables; field names differ by ad product
 (``deliveryStatus`` vs ``state``, flight budgets vs daily campaign budgets), and the views map both
 onto common columns. Budget views use the *current* budget; earlier values are in
-``entity_history``.
+``ads_metadata_history``.
 """
 
 from __future__ import annotations
@@ -15,23 +15,26 @@ from __future__ import annotations
 import duckdb
 
 VIEWS = [
-    # live performance rows (tombstones excluded)
+    # live rows of every dataset (tombstones excluded)
+    """create or replace view analytic as
+       select * from ads_analytic where not is_deleted""",
+    # Stream performance rows: what the report views below are built on
     """create or replace view performance as
-       select * from performance_all where not is_deleted""",
-    # one current payload per entity: the newer of stream and API
-    """create or replace view entities_current as
-       select entity_type, entity_id, advertiser_id, parent_id,
-              case when stream_payload is null then api_payload
-                   when api_payload is null then stream_payload
-                   when stream_version >= epoch_ms(api_fetched_at) then stream_payload
-                   else api_payload end as payload,
-              case when stream_payload is null then 'api'
-                   when api_payload is null then 'stream'
-                   when stream_version >= epoch_ms(api_fetched_at) then 'stream'
-                   else 'api' end as payload_source
-       from entities""",
+       select * from analytic where dataset = 'ads-performance-v1'""",
+    # one current payload per document: the newer of the main source and the API
+    """create or replace view metadata_current as
+       select platform, doc_type, doc_id, advertiser_id, parent_id,
+              case when payload is null then payload_api
+                   when payload_api is null then payload
+                   when payload_version >= payload_api_version then payload
+                   else payload_api end as payload,
+              case when payload is null then 'api'
+                   when payload_api is null then payload_source
+                   when payload_version >= payload_api_version then payload_source
+                   else 'api' end as source
+       from ads_metadata""",
     """create or replace view campaigns as
-       select entity_id as campaign_id, advertiser_id,
+       select doc_id as campaign_id, advertiser_id,
               json_extract_string(payload, '$.adProduct') as ad_product,
               json_extract_string(payload, '$.name') as campaign_name,
               coalesce(json_extract_string(payload, '$.deliveryStatus'),
@@ -41,26 +44,26 @@ VIEWS = [
               json_extract_string(payload, '$.targetingType') as targeting_type,
               json_extract_string(payload, '$.currencyCode') as currency,
               json_extract_string(payload, '$.timeZone') as time_zone,
-              payload_source
-       from entities_current where entity_type = 'campaign'""",
+              source
+       from metadata_current where doc_type = 'campaign'""",
     """create or replace view flights as
-       select entity_id as flight_id, parent_id as campaign_id, advertiser_id,
+       select doc_id as flight_id, parent_id as campaign_id, advertiser_id,
               cast(json_extract_string(payload, '$.startDate') as date) as start_date,
               cast(json_extract_string(payload, '$.endDate') as date) as end_date,
               cast(json_extract(payload, '$.budget.amount') as double) as budget,
               json_extract_string(payload, '$.budget.currency') as currency
-       from entities_current where entity_type = 'flight'""",
+       from metadata_current where doc_type = 'flight'""",
     """create or replace view ad_groups as
-       select entity_id as ad_group_id, parent_id as campaign_id, advertiser_id,
+       select doc_id as ad_group_id, parent_id as campaign_id, advertiser_id,
               json_extract_string(payload, '$.name') as ad_group_name,
               coalesce(json_extract_string(payload, '$.deliveryStatus'),
                        json_extract_string(payload, '$.state')) as status,
               cast(coalesce(json_extract(payload, '$.bid.baseBid'),
                             json_extract(payload, '$.defaultBid')) as double) as default_bid
-       from entities_current where entity_type = 'ad_group'""",
+       from metadata_current where doc_type = 'ad_group'""",
     # DSP targets, Sponsored Products keywords and product/auto targets
     """create or replace view targets as
-       select entity_id as target_id, parent_id as ad_group_id, advertiser_id,
+       select doc_id as target_id, parent_id as ad_group_id, advertiser_id,
               case when json_extract_string(payload, '$.keywordText') is not null then 'KEYWORD'
                    when json_extract_string(payload, '$.expressionType') is not null then 'PRODUCT_TARGET'
                    else json_extract_string(payload, '$.type') end as target_type,
@@ -71,7 +74,7 @@ VIEWS = [
               coalesce(json_extract_string(payload, '$.deliveryStatus'),
                        json_extract_string(payload, '$.state')) as status,
               cast(json_extract(payload, '$.bid') as double) as bid
-       from entities_current where entity_type = 'target'""",
+       from metadata_current where doc_type = 'target'""",
     # the main business view
     """create or replace view campaign_daily as
        select p.date_value as date, p.advertiser_account_id as advertiser_id,
@@ -128,29 +131,19 @@ VIEWS = [
     """create or replace view freshness as
        select advertiser_account_id as advertiser_id,
               max(date_value || ' ' || lpad(hour_value::varchar, 2, '0') || ':00') as latest_local_hour,
-              max(stream_batch_version) as latest_batch_version
-       from performance_all group by 1""",
-    # coverage: performance entities with no metadata at all
+              max(meta_version) as latest_version
+       from ads_analytic group by 1""",
+    # coverage: ids referenced by performance rows with no metadata at all
     """create or replace view missing_metadata as
-       select distinct 'campaign' as entity_type, p.campaign_id as entity_id, p.advertiser_account_id as advertiser_id
-       from performance_all p left join entities e
-         on e.entity_type = 'campaign' and e.entity_id = p.campaign_id
-       where e.entity_id is null
-       union
-       select distinct 'flight', p.flight_id, p.advertiser_account_id
-       from performance_all p left join entities e
-         on e.entity_type = 'flight' and e.entity_id = p.flight_id
-       where e.entity_id is null and p.flight_id is not null
-       union
-       select distinct 'ad_group', p.ad_group_id, p.advertiser_account_id
-       from performance_all p left join entities e
-         on e.entity_type = 'ad_group' and e.entity_id = p.ad_group_id
-       where e.entity_id is null and p.ad_group_id is not null
-       union
-       select distinct 'target', p.ad_group_target_id, p.advertiser_account_id
-       from performance_all p left join entities e
-         on e.entity_type = 'target' and e.entity_id = p.ad_group_target_id
-       where e.entity_id is null and p.ad_group_target_id is not null""",
+       with refs as (
+           select distinct platform, advertiser_account_id as advertiser_id, doc_type, doc_id
+           from ads_analytic
+           cross join lateral (values ('campaign', campaign_id), ('flight', flight_id),
+                                      ('ad_group', ad_group_id), ('target', ad_group_target_id)) v(doc_type, doc_id)
+           where dataset = 'ads-performance-v1' and doc_id is not null
+       )
+       select r.doc_type, r.doc_id, r.advertiser_id
+       from refs r anti join ads_metadata m using (platform, doc_type, doc_id)""",
 ]
 
 

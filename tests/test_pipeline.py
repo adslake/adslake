@@ -17,7 +17,7 @@ from adslake.schema import PERFORMANCE, to_column
 
 warnings.filterwarnings("ignore", message="Delete operation did not match any records")
 
-KEY = PERFORMANCE.key_columns
+KEY = PERFORMANCE.dimension_columns
 METRICS = PERFORMANCE.metric_columns
 
 
@@ -56,11 +56,11 @@ def test_merged_state_equals_truth(world):
 
 def test_tombstones_are_kept_not_resurrected(world):
     _, lake, stats, _ = world
-    n = lake.duck().execute("select count(*) from performance_all where is_deleted").fetchone()[0]
+    n = lake.duck().execute("select count(*) from ads_analytic where is_deleted").fetchone()[0]
     assert n > 0
     # every tombstone has all metrics null
     bad = lake.duck().execute(
-        f"select count(*) from performance_all where is_deleted and coalesce({', '.join(METRICS)}) is not null"
+        f"select count(*) from ads_analytic where is_deleted and coalesce({', '.join(METRICS)}) is not null"
     ).fetchone()[0]
     assert bad == 0
 
@@ -68,13 +68,13 @@ def test_tombstones_are_kept_not_resurrected(world):
 def test_crash_before_archive_is_noop(world):
     """A run merged and wrote the ledger, then crashed before archiving: objects are back in place."""
     out, lake, _, _ = world
-    before = lake.performance().current_snapshot().snapshot_id
+    before = lake.analytic().current_snapshot().snapshot_id
     bucket = out / "bucket"
     shutil.copytree(bucket / "archive", bucket, dirs_exist_ok=True)
     shutil.rmtree(bucket / "archive")
     again = run_ingest(lake, LocalStore(bucket))
     assert again["objects"] == 0 and again["already_merged"] == again["listed"] > 0
-    assert lake.performance().current_snapshot().snapshot_id == before
+    assert lake.analytic().current_snapshot().snapshot_id == before
     assert LocalStore(bucket).list_pending() == []
 
 
@@ -85,8 +85,8 @@ def test_merge_without_ledger_is_noop(world):
     uri, = lake.duck().execute(
         "select uri from ingest_files where dataset_id = 'ads-performance-v1' limit 1").fetchone()
     t = LocalStore(out / "bucket").read(uri)
-    t = t.append_column("source_uri", pa.array([uri] * t.num_rows, pa.string()))
-    assert lake.merge_performance(t)["written"] == 0
+    t = t.append_column("meta_source_uri", pa.array([uri] * t.num_rows, pa.string()))
+    assert lake.merge_analytic(t)["written"] == 0
     assert _lake_live(lake) == _truth_live(out)
 
 
@@ -108,7 +108,7 @@ def test_stream_entity_versions_out_of_order(world):
     import json
     api = FakeAdsApi(out / "api").by_key
     rows = lake.duck().execute(
-        "select entity_type, entity_id, stream_payload from entities where stream_payload is not null"
+        "select doc_type, doc_id, payload from ads_metadata where payload is not null"
     ).fetchall()
     assert rows
     for et, eid, payload in rows:
@@ -136,3 +136,20 @@ def test_sponsored_products(world):
     b = con.execute("""select round(sum(metric_total_cost), 2) from performance
                        where ad_product_value = 'SPONSORED_PRODUCTS'""").fetchone()[0]
     assert abs(a - b) < 0.05
+
+
+def test_dimensions_key_is_unique_and_stable(world):
+    """One row per dimensions_key; a new delivered column is added without changing existing keys."""
+    out, lake, _, _ = world
+    import pyarrow as pa
+    con = lake.duck()
+    assert con.execute("select count(*) - count(distinct dimensions_key) from ads_analytic").fetchone()[0] == 0
+    uri, = con.execute(
+        "select uri from ingest_files where dataset_id = 'ads-performance-v1' limit 1").fetchone()
+    t = LocalStore(out / "bucket").read(uri)
+    t = t.append_column("placement.value", pa.nulls(t.num_rows, pa.string()))
+    t = t.append_column("meta_source_uri", pa.array([uri] * t.num_rows, pa.string()))
+    res = lake.merge_analytic(t)
+    assert res["columns_added"] == ["placement_value"] and res["written"] == 0
+    assert "placement_value" in lake.analytic().schema().column_names
+    assert _lake_live(lake) == _truth_live(out)

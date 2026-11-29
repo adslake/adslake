@@ -4,7 +4,7 @@ Stream entity feeds only carry changes saved after subscribing, so an entity tha
 never arrives. Two complementary fixes:
 
 - ``full``: on subscribe, list every entity of the advertiser through the API once;
-- ``gaps``: find ids that performance references but the entity table lacks, fetch only those.
+- ``gaps``: find ids that performance references but ``ads_metadata`` lacks, fetch only those.
 
 ``AdsApi`` is the seam: ``FakeAdsApi`` serves the generator's API snapshot; a real client calls
 the Amazon Ads API (DSP and Sponsored Products v3 endpoints) with the customer's refresh token and
@@ -58,7 +58,7 @@ def _entity_id(entity_type: str, payload: dict) -> str:
 def _events(entity_type: str, payloads: list[dict]) -> list[dict]:
     version = int(now().timestamp() * 1000)
     pf = PARENT_FIELD[entity_type]
-    return [{"entity_type": entity_type, "entity_id": _entity_id(entity_type, p),
+    return [{"doc_type": entity_type, "doc_id": _entity_id(entity_type, p),
              "advertiser_id": p["advertiserId"], "parent_id": p.get(pf) if pf else None,
              "version": version, "payload": p} for p in payloads]
 
@@ -67,16 +67,16 @@ def bootstrap_full(lake: Lake, api: AdsApi, advertiser_ids: list[str]) -> int:
     n = 0
     for adv in advertiser_ids:
         for et in ID_FIELD:
-            n += lake.merge_entities(_events(et, api.list_entities(adv, et)), source="api")
+            n += lake.merge_metadata(_events(et, api.list_entities(adv, et)), source="api")
     return n
 
 
 def bootstrap_gaps(lake: Lake, api: AdsApi) -> dict:
-    missing = lake.duck().sql("select entity_type, entity_id from missing_metadata").fetchall()
+    missing = lake.duck().sql("select doc_type, doc_id from missing_metadata").fetchall()
     by_type: dict[str, list[str]] = {}
     for et, eid in missing:
         by_type.setdefault(et, []).append(eid)
     fetched = 0
     for et, ids in by_type.items():
-        fetched += lake.merge_entities(_events(et, api.get_entities(et, sorted(ids))), source="api")
+        fetched += lake.merge_metadata(_events(et, api.get_entities(et, sorted(ids))), source="api")
     return {"missing": len(missing), "fetched": fetched}

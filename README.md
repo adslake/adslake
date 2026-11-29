@@ -31,21 +31,33 @@ a few reports.
 
 ## How the merge works
 
-- The record key is the full set of key dimensions. For each key, the row with the highest
-  `streamBatch.version` wins, whatever order the files arrived in.
+- There is no configured record key. Columns named `metric_*` are metrics, `meta_*` are delivery
+  bookkeeping, and every other column is a dimension. All dimensions together are the key, stored
+  as `dimensions_key` (an MD5 of the non-null values). For each key, the row with the highest
+  `meta_version` (Stream's batch version) wins, whatever order the files arrived in.
+- A delivered column we haven't seen before is added to the table and becomes part of the key.
+  Null values are left out of the hash, so existing rows keep their keys.
 - A row where every metric is null is a delete. We keep it as a tombstone (`is_deleted = true`) so
   that an older version arriving later can't bring the row back.
 - A ledger of merged S3 objects lets repeated notifications be skipped. If the ledger write is lost
   after a crash, merging the same object again changes nothing, because of the version rule.
-- Each run rewrites only the partitions it touches (date × advertiser).
-- Entities keep both the Stream payload and the Ads API payload; the views read whichever is newer.
+- Each run rewrites only the partitions it touches (dataset × date).
+- Metadata documents keep the main payload (Stream for Amazon Ads) in `payload` and the API
+  payload in `payload_api`; the views read whichever is newer. For platforms with no feed, only
+  `payload_api` is filled.
   The `missing_metadata` view lists ids that appear in performance data but have no metadata yet,
   and the bootstrap step fetches just those from the API.
 
 ## Tables and views
 
-Tables: `performance` (merged Stream rows), `entities` (current state of campaigns, flights, ad
-groups and targets), `entity_history` (every version we have seen), `ingest_files` (the ledger).
+The tables are the same for every ad platform:
+
+- `ads_analytic`: merged metric rows of all datasets, tombstones included;
+- `ads_metadata`: current state of campaigns, flights, ad groups and targets (`doc_type`, `doc_id`);
+- `ads_metadata_history`: every document version we have seen;
+- `ingest_files`: the ledger.
+
+`performance` is a view over `ads_analytic`: live rows of the Stream `ads-performance-v1` dataset.
 
 Views:
 
@@ -57,15 +69,12 @@ Views:
   metadata.
 
 Days are in the advertiser's time zone, as Stream delivers them. Budget views use the current
-budget; older values are in `entity_history`.
+budget; older values are in `ads_metadata_history`.
 
 ## Limitations
 
-This is an early version. The performance schema covers only the dimensions the demo needs; a real
-deployment takes the full record key from the dataset schema, because dropping a key dimension
-quietly merges rows that should stay separate. Amazon hasn't published the Stream v2 metadata
-datasets yet, so the entity layout here is our best guess and uses field names from the public Ads
-API.
+This is an early version. Amazon hasn't published the Stream v2 metadata datasets yet, so the
+metadata layout here is our best guess and uses field names from the public Ads API.
 
 In AWS the same library runs as a scheduled job in your own account; the design is in
 [docs/architecture.md](docs/architecture.md).

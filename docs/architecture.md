@@ -12,7 +12,7 @@ locally, in Lambda and in Glue; only the catalog and storage adapters change.
                     │   1. list new objects in the bucket, skip ones in the ledger       │
                     │   2. merge everything that arrived, one commit per table           │
                     │   3. write ledger, move merged objects to archive/                 │
-                    │   4. metadata gaps ──▶ Amazon Ads API ──▶ entities                 │
+                    │   4. metadata gaps ──▶ Amazon Ads API ──▶ ads_metadata             │
                     │                               │                                    │
                     │  Daily                        │                                    │
                     │   - Lambda  account discovery + subscription reconcile             │
@@ -33,9 +33,9 @@ locally, in Lambda and in Glue; only the catalog and storage adapters change.
   notifications Stream sends are not needed.
 - **Safe to repeat.** Objects are archived only after the data and the ledger are committed, so a
   failed run leaves them in place for the next one; re-merging an object is a no-op.
-- **Partition-level copy-on-write.** A run touches few (event date × advertiser) partitions; only those
+- **Partition-level copy-on-write.** A run touches few (dataset × event date) partitions; only those
   are rewritten.
-- **Known-ids lookup.** The gap check runs once per run against `entities`; no cache cluster is
+- **Known-ids lookup.** The gap check runs once per run against `ads_metadata`; no cache cluster is
   needed in the customer's account.
 - **Glue Data Catalog + S3 first.** Athena reads the tables directly. S3 Tables (managed
   compaction) can come later behind the same catalog interface.

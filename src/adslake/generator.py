@@ -198,7 +198,7 @@ def _tombstone() -> dict:
 
 
 def _key(row: dict) -> tuple:
-    return tuple(row[f.delivered] for f in PERFORMANCE.by_role("key"))
+    return tuple(row[f.delivered] for f in PERFORMANCE.by_role("dim"))
 
 
 class _Writer:

@@ -99,11 +99,11 @@ def run_ingest(lake: Lake, store) -> dict:
         tables = []
         for uri, version in perf.items():
             t = store.read(uri)
-            t = t.append_column("source_uri", pa.array([uri] * t.num_rows, pa.string()))
+            t = t.append_column("meta_source_uri", pa.array([uri] * t.num_rows, pa.string()))
             tables.append(t)
             ledger.append({"uri": uri, "dataset_id": PERFORMANCE.dataset_id,
                            "batch_version": version, "rows": t.num_rows, "ingested_at": now()})
-        stats["performance"] = lake.merge_performance(pa.concat_tables(tables, promote_options="permissive"))
+        stats["analytic"] = lake.merge_analytic(pa.concat_tables(tables, promote_options="permissive"))
         stats["objects"] += len(perf)
 
     changed = 0
@@ -111,8 +111,8 @@ def run_ingest(lake: Lake, store) -> dict:
         ents = todo.get(dataset, {})
         for uri, version in ents.items():
             rows = store.read(uri).to_pylist()
-            changed += lake.merge_entities([{
-                "entity_type": r["entityType"], "entity_id": r["entityId"],
+            changed += lake.merge_metadata([{
+                "doc_type": r["entityType"], "doc_id": r["entityId"],
                 "advertiser_id": r["advertiserId"], "parent_id": r["parentId"],
                 "version": r["version"], "payload": r["payload"]} for r in rows],
                 source="stream", source_uri=uri)
@@ -120,7 +120,7 @@ def run_ingest(lake: Lake, store) -> dict:
                            "rows": len(rows), "ingested_at": now()})
         stats["objects"] += len(ents)
     if any(ds in todo for ds in ENTITY_DATASETS.values()):
-        stats["entities_changed"] = changed
+        stats["metadata_changed"] = changed
 
     if unknown:
         stats["unknown_datasets"] = sorted(unknown)
